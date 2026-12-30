@@ -1,6 +1,9 @@
-use std::fmt::{
-  self,
-  Display,
+use std::{
+  collections::HashMap,
+  fmt::{
+    self,
+    Display,
+  },
 };
 
 use misstep::{
@@ -14,8 +17,12 @@ use rusqlite::{
 use size::Size;
 
 use crate::{
+  AddedReferrers,
+  DiffReport,
+  DiffStatus,
   StorePath,
   StorePathInfo,
+  StoreSnapshot,
   store::{
     StoreBackend,
     queries,
@@ -47,6 +54,50 @@ impl DbConnection {
   }
 }
 
+impl StoreSnapshot {
+  /// Collect direct reverse dependencies in this closure.
+  ///
+  /// # Errors
+  /// Returns an error if the local Nix database cannot be read.
+  pub fn added_referrers(&self, report: &DiffReport) -> Result<AddedReferrers> {
+    let db = DbConnection::open(super::DATABASE_PATH)?;
+    self.query_referrers(&db, report)
+  }
+
+  fn query_referrers(
+    &self,
+    db: &DbConnection,
+    report: &DiffReport,
+  ) -> Result<AddedReferrers> {
+    let mut parents: AddedReferrers = report
+      .diffs
+      .iter()
+      .filter(|diff| diff.status() == DiffStatus::Added)
+      .map(|diff| (diff.name.clone(), Default::default()))
+      .collect();
+    let names = self
+      .closure
+      .iter()
+      .map(|info| (&info.path, info.path.name_and_version().0))
+      .collect::<HashMap<_, _>>();
+
+    for (&path, &name) in &names {
+      let Some(referrers) = parents.get_mut(name) else {
+        continue;
+      };
+      for parent in query_store_paths(&db.conn, queries::REFERRERS, path)? {
+        if let Some(&parent_name) = names.get(&parent)
+          && parent_name != name
+        {
+          referrers.insert(parent_name.to_owned());
+        }
+      }
+    }
+    parents.retain(|_, names| !names.is_empty());
+    Ok(parents)
+  }
+}
+
 impl StoreBackend for DbConnection {
   fn query_system_derivations(
     &self,
@@ -60,6 +111,37 @@ impl StoreBackend for DbConnection {
     path: &StorePath,
   ) -> Result<Vec<StorePathInfo>> {
     query_store_path_info(&self.conn, path)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{
+    diff_store_snapshots,
+    store::{
+      query_store_snapshot_with_backend,
+      test_utils::{
+        create_diamond_test_db,
+        fixtures::store_path,
+      },
+    },
+  };
+
+  #[test]
+  fn shared_dependency_only_lists_parents_in_the_new_closure() -> Result<()> {
+    let db = create_diamond_test_db()?;
+    let conn = DbConnection::open(db.db_path().to_string_lossy())?;
+    let root = StorePath::try_from(store_path("package-b"))?;
+    let old = StoreSnapshot {
+      closure:  vec![],
+      selected: vec![],
+    };
+    let new = query_store_snapshot_with_backend(&conn, &root)?;
+    let report = diff_store_snapshots(&old, &new);
+    let parents = new.query_referrers(&conn, &report)?;
+    assert_eq!(parents["package-d"], ["package-b".to_owned()].into());
+    Ok(())
   }
 }
 

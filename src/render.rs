@@ -1,5 +1,9 @@
 use std::{
   cmp::Ordering,
+  collections::{
+    BTreeMap,
+    BTreeSet,
+  },
   fmt::{
     self,
     Write as _,
@@ -34,6 +38,9 @@ use crate::{
   VersionDiff,
   diff::VersionPiece,
 };
+
+/// Added package names and the packages that directly reference them.
+pub type AddedReferrers = BTreeMap<String, BTreeSet<String>>;
 
 /// Controls which package diffs a human-readable report shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,9 +85,28 @@ pub fn write_diff_report(
   report: &DiffReport,
   options: RenderOptions,
 ) -> Result<usize, fmt::Error> {
+  write_diff_report_with_referrers(
+    writer,
+    report,
+    options,
+    &AddedReferrers::new(),
+  )
+}
+
+/// Like [`write_diff_report`], with direct referrers beside added packages.
+///
+/// # Errors
+///
+/// Returns an error if writing to the output fails.
+pub fn write_diff_report_with_referrers(
+  writer: &mut impl fmt::Write,
+  report: &DiffReport,
+  options: RenderOptions,
+  parents: &AddedReferrers,
+) -> Result<usize, fmt::Error> {
   writeln!(writer)?;
 
-  let hidden = render_package_diffs(writer, &report.diffs, options)?;
+  let hidden = render_package_diffs(writer, &report.diffs, options, parents)?;
 
   if report.diffs.len() > hidden {
     writeln!(writer)?;
@@ -139,6 +165,7 @@ fn render_package_diffs(
   writer: &mut impl fmt::Write,
   diffs: &[PackageDiff],
   options: RenderOptions,
+  parents: &AddedReferrers,
 ) -> Result<usize, fmt::Error> {
   let mut diffs = diffs.iter().collect::<Vec<_>>();
   diffs.sort_by(|a, b| {
@@ -148,13 +175,14 @@ fn render_package_diffs(
       .then_with(|| a.status().cmp(&b.status()))
   });
 
-  render_diffs(writer, &diffs, options)
+  render_diffs(writer, &diffs, options, parents)
 }
 
 fn render_diffs(
   writer: &mut impl fmt::Write,
   diffs: &[&PackageDiff],
   options: RenderOptions,
+  parents: &AddedReferrers,
 ) -> Result<usize, fmt::Error> {
   let name_width = diffs
     .iter()
@@ -196,6 +224,11 @@ fn render_diffs(
 
     for diff in &shown {
       render_diff(writer, diff, name_width)?;
+      if let Some(names) = parents.get(&diff.name) {
+        let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+        write!(writer, "  <- {}", names.join(", ").dim())?;
+      }
+      writeln!(writer)?;
     }
   }
 
@@ -223,7 +256,7 @@ fn render_diff(
 
   let size_delta = fmt_package_size_delta(diff.size);
   let Some(change) = &diff.change else {
-    return writeln!(writer, "{size_delta}");
+    return write!(writer, "{size_delta}");
   };
 
   let (old_str, new_str) =
@@ -234,9 +267,9 @@ fn render_diff(
     ""
   };
   if size_delta.is_empty() {
-    writeln!(writer, "{old_str}{arrow}{new_str}")
+    write!(writer, "{old_str}{arrow}{new_str}")
   } else {
-    writeln!(writer, "{old_str}{arrow}{new_str}, {size_delta}")
+    write!(writer, "{old_str}{arrow}{new_str}, {size_delta}")
   }
 }
 
@@ -669,7 +702,7 @@ mod tests {
     render_package_diffs(&mut output, &diffs, RenderOptions {
       full: true,
       ..RenderOptions::default()
-    })
+    }, &AddedReferrers::new())
     .unwrap();
 
     let alpha = output.find("[U.] alpha").unwrap();
@@ -715,7 +748,7 @@ mod tests {
     render_package_diffs(&mut output, &diffs, RenderOptions {
       full: true,
       ..RenderOptions::default()
-    })
+    }, &AddedReferrers::new())
     .unwrap();
 
     assert!(

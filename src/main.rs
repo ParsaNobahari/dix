@@ -21,6 +21,7 @@ use std::{
 };
 
 use dix::{
+  AddedReferrers,
   DiffReport,
   RenderOptions,
   SnapshotDocument,
@@ -81,6 +82,10 @@ enum Command {
     old_path: PathBuf,
     /// Store path, or JSON file written by `dix snapshot`.
     new_path: PathBuf,
+
+    /// Show direct reverse dependencies of added packages.
+    #[pound(long)]
+    reverse_deps: bool,
 
     /// Select the output format to use.
     #[pound(long, default = OutputFormat::Human)]
@@ -251,13 +256,28 @@ fn run(command: Command) -> misstep::Result<ExitCode> {
     Command::Diff {
       old_path,
       new_path,
+      reverse_deps,
       output,
       render,
       status,
     } => {
-      let report = diff_paths(&old_path, &new_path)?;
+      if reverse_deps && (output == OutputFormat::Json || is_json_file(&new_path)?)
+      {
+        misstep::bail!(
+          "--reverse-deps requires human output and a local new store path"
+        );
+      }
+      let (report, parents) =
+        diff_paths(&old_path, &new_path, reverse_deps && !status.quiet)?;
       if !status.quiet {
-        print_diff(&old_path, &new_path, &report, output, render.into())?;
+        print_diff(
+          &old_path,
+          &new_path,
+          &report,
+          output,
+          render.into(),
+          &parents,
+        )?;
       }
       status.exit_status(report.has_changes())
     },
@@ -321,12 +341,22 @@ fn print_snapshot(path: &Path) -> misstep::Result<()> {
 /// # Errors
 ///
 /// Returns an error if a path cannot be loaded as a store path or snapshot.
-fn diff_paths(old_path: &Path, new_path: &Path) -> misstep::Result<DiffReport> {
+fn diff_paths(
+  old_path: &Path,
+  new_path: &Path,
+  reverse_deps: bool,
+) -> misstep::Result<(DiffReport, AddedReferrers)> {
   // Only opened if an argument is not a snapshot file.
   let store: LazyCell<dix::Store> = LazyCell::new(dix::Store::open);
   let old = load_snapshot(old_path, &store)?;
   let new = load_snapshot(new_path, &store)?;
-  Ok(dix::diff_store_snapshots(&old.snapshot, &new.snapshot))
+  let report = dix::diff_store_snapshots(&old.snapshot, &new.snapshot);
+  let parents = if reverse_deps {
+    new.snapshot.added_referrers(&report)?
+  } else {
+    AddedReferrers::new()
+  };
+  Ok((report, parents))
 }
 
 /// Prints `report`, the diff between `old_path` and `new_path`, to stdout.
@@ -344,10 +374,11 @@ fn print_diff(
   report: &DiffReport,
   output: OutputFormat,
   options: RenderOptions,
+  parents: &AddedReferrers,
 ) -> misstep::Result<()> {
   match output {
     OutputFormat::Human => {
-      let hidden = display_diff(old_path, new_path, report, options)?;
+      let hidden = display_diff(old_path, new_path, report, options, parents)?;
       dix::write_hidden_note(&mut io::stdout().lock(), hidden, "--full")?;
       Ok(())
     },
@@ -467,7 +498,13 @@ fn print_last(
           old.number,
           new.number
         )?;
-        hidden += display_diff(&old.path, &new.path, report, options)?;
+        hidden += display_diff(
+          &old.path,
+          &new.path,
+          report,
+          options,
+          &AddedReferrers::new(),
+        )?;
       }
       dix::write_hidden_note(&mut io::stdout().lock(), hidden, "--full")?;
       Ok(())
@@ -504,6 +541,7 @@ fn display_diff(
   new_path: &Path,
   report: &DiffReport,
   options: RenderOptions,
+  parents: &AddedReferrers,
 ) -> misstep::Result<usize> {
   let mut out = WriteFmt(io::stdout());
 
@@ -526,7 +564,8 @@ fn display_diff(
       .display(),
   )?;
 
-  let hidden = dix::write_diff_report(&mut out, report, options)?;
+  let hidden =
+    dix::write_diff_report_with_referrers(&mut out, report, options, parents)?;
 
   tracing::info!("diff report rendered");
 
@@ -568,11 +607,12 @@ mod tests {
   fn diff_subcommand_parses() {
     let cli = Cli::try_parse_from(["diff", "/old", "/new"]).unwrap();
     assert_eq!(cli.command, Command::Diff {
-      old_path: PathBuf::from("/old"),
-      new_path: PathBuf::from("/new"),
-      output:   OutputFormat::Human,
-      render:   RenderArgs::default(),
-      status:   StatusArgs::default(),
+      old_path:     PathBuf::from("/old"),
+      new_path:     PathBuf::from("/new"),
+      reverse_deps: false,
+      output:       OutputFormat::Human,
+      render:       RenderArgs::default(),
+      status:       StatusArgs::default(),
     });
   }
 

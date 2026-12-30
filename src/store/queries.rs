@@ -1,3 +1,10 @@
+pub const REFERRERS: &str = "
+  SELECT parent.path FROM ValidPaths child
+  JOIN Refs ON child.id = Refs.reference
+  JOIN ValidPaths parent ON parent.id = Refs.referrer
+  WHERE child.path = ?1;
+";
+
 pub const QUERY_SYSTEM_DERIVATIONS: &str = "
       WITH
         systemderiv AS (

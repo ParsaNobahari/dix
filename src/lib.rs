@@ -18,8 +18,10 @@ pub use diff::{
 };
 mod render;
 pub use render::{
+  AddedReferrers,
   RenderOptions,
   write_diff_report,
+  write_diff_report_with_referrers,
   write_hidden_note,
 };
 mod report;
